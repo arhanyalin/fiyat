@@ -202,8 +202,8 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;padding:12px 12px 0}
     <h2 id="sheetTitle">Ürün listesi</h2>
     <dl>
       <dt>Ürün sayısı</dt><dd id="sCount">–</dd>
-      <dt>Liste tarihi</dt><dd id="sDate">–</dd>
-      <dt>Telefona indirildi</dt><dd id="sFetched">–</dd>
+      <dt id="sDateL">Liste tarihi</dt><dd id="sDate">–</dd>
+      <dt id="sFetchedL">Telefona indirildi</dt><dd id="sFetched">–</dd>
     </dl>
     <p class="warn" id="sWarn" hidden></p>
     <p class="note">Liste, uygulama her açıldığında internet varsa kendiliğinden yenilenir. İnternet yokken telefondaki son liste kullanılır.</p>
@@ -228,13 +228,15 @@ main{flex:1;min-height:0;display:flex;flex-direction:column;padding:12px 12px 0}
 </div>
 <div class="toast" id="toast" hidden></div>
 
+<script src="ayar.js"></script>
 <script src="liste.js"></script>
 <script>
 "use strict";
 (function(){
 /* ============================================================
    Fiyat Okuyucu
-   Ürün listesi: bu dosyayla aynı klasördeki urunler.enc (sifrele.html ile üretilen şifreli dosya).
+   Ürün listesi: ayar.js içinde Drive adresi varsa Google Drive’dan (Apps Script, şifre orada kontrol edilir),
+   yoksa bu dosyayla aynı klasördeki urunler.enc dosyasından (sifrele.html ile üretilen şifreli dosya) okunur.
    Şifre kodun içinde yoktur; liste yalnızca doğru şifreyle çözülür.
    ============================================================ */
 const DATA_FILE = "urunler.enc";
@@ -243,7 +245,10 @@ const $ = id => document.getElementById(id);
 /* ---------- Durum ---------- */
 let products = new Map();          // anahtar -> [ad, fiyat]
 let meta = null;                   // {count, listDate, fetched, bad, source}
-let unlocked = false, savedPw = null, pendingEnc = null;
+let unlocked = false, savedPw = null, lastSync = 0, syncing = false;
+// ayar.js içinde Google Apps Script adresi varsa liste Drive'dan, yoksa urunler.enc dosyasından okunur.
+const DRIVE = (typeof DRIVE_URL === "string" && /^https:\/\/script\.google\.com\//.test(DRIVE_URL.trim())) ? DRIVE_URL.trim() : "";
+const SYNC_MIN = 10 * 60 * 1000;   // arka plandan dönüşte en fazla 10 dakikada bir yenile
 
 /* ---------- Telefonda saklama (IndexedDB) ---------- */
 function idb(){
@@ -263,20 +268,43 @@ async function idbSet(k, v){
 }
 function useData(d){
   products = new Map(d.items.map(i => [i[0], [i[1], i[2]]]));
-  meta = {count: products.size, listDate: d.listDate, fetched: d.fetched, bad: d.bad, source: d.source};
+  meta = {count: products.size, listDate: d.listDate, fetched: d.fetched, bad: d.bad, source: d.source, files: d.files || []};
   renderMeta();
 }
-async function fetchEnc(){          // sunucudaki şifreli liste; yoksa null, internet yoksa hata
+function listError(code, msg){ const e = new Error(msg || code); e.code = code; return e; }
+// Listeyi getirir. Hata kodları: password | missing | format | server | insecure; kodsuz hata = bağlantı yok.
+async function loadList(pw){
+  if (DRIVE){
+    const res = await fetch(DRIVE, {method:"POST", body: JSON.stringify({p: pw}), redirect:"follow"});
+    let j;
+    try { j = await res.json(); } catch(_){ throw listError("server", "Drive bağlantısı beklenmeyen bir yanıt verdi."); }
+    if (!j || !j.ok) throw listError(j && j.error === "password" ? "password" : "server", j && j.message);
+    if (!j.items || !j.items.length) throw listError("server", "Drive’daki dosyalarda ürün bulunamadı.");
+    return {items: j.items, bad: 0, source: "Google Drive", listDate: null, files: j.files || []};
+  }
   const res = await fetch(DATA_FILE + "?t=" + Date.now(), {cache:"no-store"});
-  if (!res.ok || /text\/html/.test(res.headers.get("content-type") || "")) return null;
-  return {buf: await res.arrayBuffer(), lm: res.headers.get("last-modified")};
+  if (!res.ok || /text\/html/.test(res.headers.get("content-type") || "")) throw listError("missing");
+  const d = await decryptList(await res.arrayBuffer(), pw);
+  const lm = res.headers.get("last-modified");
+  if (!d.listDate && lm) d.listDate = Date.parse(lm);
+  return d;
 }
-async function openList(enc, pw){   // şifre yanlışsa hata fırlatır
-  const d = await decryptList(enc.buf, pw);
-  d.fetched = Date.now();
-  if (!d.listDate && enc.lm) d.listDate = Date.parse(enc.lm);
+async function applyList(pw){
+  const d = await loadList(pw);
+  d.fetched = Date.now(); lastSync = d.fetched;
   useData(d); savedPw = pw;
   try { await idbSet("data", d); await idbSet("pw", pw); } catch(e){}
+}
+// Kayıtlı şifreyle listeyi yeniler; şifre değiştiyse telefonu kilitler. Yenilediyse true döner.
+async function sync(minAge){
+  if (!unlocked || syncing || !savedPw) return false;
+  if (minAge && Date.now() - lastSync < minAge) return false;
+  syncing = true;
+  try { await applyList(savedPw); return true; }
+  catch(e){
+    if (e.code === "password"){ await wipe(); lock("Şifre değişti. Yeni şifreyi girin."); return false; }
+    throw e;
+  } finally { syncing = false; }
 }
 async function wipe(){
   products = new Map(); meta = null; savedPw = null; history = []; renderHistory();
@@ -295,32 +323,32 @@ function unlock(){
 async function initData(){
   let cached = null;
   try { cached = await idbGet("data"); savedPw = await idbGet("pw"); } catch(e){}
-  if (cached && cached.items && savedPw){ useData(cached); unlock(); }
-  let enc;
-  try { enc = await fetchEnc(); }
-  catch(e){ if (!unlocked) lock("İnternet bağlantısı yok. İlk giriş için internet gerekir."); return; }
-  if (!enc){ if (!unlocked) lock("Sunucuda ürün listesi (urunler.enc) bulunamadı."); return; }
-  pendingEnc = enc;
-  if (unlocked){
-    try { await openList(enc, savedPw); }
-    catch(e){ if (e.code === "password"){ await wipe(); lock("Şifre değişti. Yeni şifreyi girin."); } }
+  if (cached && cached.items && savedPw){
+    useData(cached); lastSync = cached.fetched || 0; unlock();
+    const fromDrive = cached.source === "Google Drive";    // kaynak değiştiyse (enc <-> Drive) beklemeden yenile
+    try { await sync(DRIVE && fromDrive ? SYNC_MIN : 0); } catch(e){}   // bağlantı yoksa telefondaki liste kullanılır
     return;
   }
   lock("");
 }
 
 /* ---------- Arayüz ---------- */
+const fmtDateTime = t => t ? new Date(t).toLocaleString("tr-TR", {day:"numeric", month:"long", hour:"2-digit", minute:"2-digit"}) : "–";
 const fmtDate = t => t ? new Date(t).toLocaleDateString("tr-TR", {day:"numeric", month:"long", year:"numeric"}) : "–";
 function renderMeta(){
   if (!meta) return;
   $("sCount").textContent = meta.count.toLocaleString("tr-TR");
   $("sDate").textContent = fmtDate(meta.listDate);
-  $("sFetched").textContent = fmtDate(meta.fetched);
-  const w = $("sWarn");
-  if (meta.bad){
-    w.hidden = false;
-    w.textContent = meta.bad.toLocaleString("tr-TR") + " satırın barkodu bozuk (8,69E+12 gibi) ve atlandı. Excel’de barkod sütununu “Metin” yapıp dosyayı yeniden kaydedin ya da CSV yerine .xlsx kullanın.";
-  } else w.hidden = true;
+  $("sDate").hidden = $("sDateL").hidden = !meta.listDate;
+  $("sFetchedL").textContent = DRIVE ? "Drive’dan alındı" : "Telefona indirildi";
+  $("sFetched").textContent = fmtDateTime(meta.fetched);
+  const w = $("sWarn"), notes = [];
+  if (meta.bad) notes.push(meta.bad.toLocaleString("tr-TR") + " satırın barkodu bozuk (8,69E+12 gibi) ve atlandı. Excel’de barkod sütununu “Metin” yapıp dosyayı yeniden kaydedin ya da CSV yerine .xlsx kullanın.");
+  const perFile = new Map();      // yalnızca hiç ürün okunamayan dosyalar için uyar; ürünsüz yan sayfalar sessizce atlanır
+  meta.files.forEach(f => { const x = perFile.get(f.dosya) || {urun: 0, not: ""}; x.urun += f.urun || 0; x.not = x.not || f.not || ""; perFile.set(f.dosya, x); });
+  const empty = Array.from(perFile).filter(([, x]) => !x.urun);
+  if (empty.length) notes.push("Ürün okunamayan dosya: " + empty.map(([ad, x]) => ad + (x.not ? " (" + x.not + ")" : "")).join("; "));
+  w.hidden = !notes.length; w.textContent = notes.join(" ");
 }
 let toastTimer;
 function toast(msg){
@@ -471,7 +499,10 @@ function setupTorch(){
 document.addEventListener("visibilitychange", () => {
   if (document.hidden){
     if (running){ stopCamera(); $("camMsg").hidden = false; $("camMsgText").textContent = "Kamera duraklatıldı."; $("camStart").hidden = false; $("camStart").textContent = "Kamerayı aç"; }
-  } else if (!running && unlocked) startCamera();
+  } else {
+    if (!running && unlocked) startCamera();
+    sync(SYNC_MIN).catch(() => {});
+  }
 });
 
 /* ---------- Olaylar ---------- */
@@ -487,13 +518,10 @@ $("closeSheet").onclick = () => { $("sheet").hidden = true; };
 $("sheet").onclick = e => { if (e.target === $("sheet")) $("sheet").hidden = true; };
 $("refreshBtn").onclick = async () => {
   const b = $("refreshBtn"); b.disabled = true; b.textContent = "Liste yenileniyor…";
-  try {
-    const enc = await fetchEnc();
-    if (!enc) toast("Sunucuda ürün listesi bulunamadı");
-    else { pendingEnc = enc; await openList(enc, savedPw); toast("Liste yenilendi"); }
-  } catch(e){
-    if (e.code === "password"){ await wipe(); lock("Şifre değişti. Yeni şifreyi girin."); }
-    else toast(e.code === "format" ? "Sunucudaki liste dosyası bozuk" : "İnternet yok. Telefondaki liste kullanılıyor.");
+  try { if (await sync(0)) toast("Liste yenilendi: " + products.size.toLocaleString("tr-TR") + " ürün"); }
+  catch(e){
+    toast(e.code === "missing" ? "Sunucuda ürün listesi bulunamadı" : e.code === "format" ? "Sunucudaki liste dosyası bozuk"
+      : e.code === "server" ? "Liste okunamadı: " + e.message : "Bağlantı yok. Telefondaki liste kullanılıyor.");
   }
   b.disabled = false; b.textContent = "Listeyi yenile";
 };
@@ -503,15 +531,14 @@ $("lockForm").onsubmit = async e => {
   const pw = $("lockInput").value; if (!pw) return;
   const btn = $("lockBtn"), say = m => { $("lockMsg").textContent = m; $("lockMsg").hidden = false; };
   btn.disabled = true; btn.textContent = "Kontrol ediliyor…";
-  try {
-    if (!pendingEnc){
-      try { pendingEnc = await fetchEnc(); } catch(_){ say("İnternet bağlantısı yok. Bağlanıp tekrar deneyin."); return; }
-      if (!pendingEnc){ say("Sunucuda ürün listesi (urunler.enc) bulunamadı."); return; }
-    }
-    await openList(pendingEnc, pw);
-    unlock();
-  } catch(err){
-    say(err.code === "password" ? "Şifre yanlış." : err.code === "insecure" ? "Bu sayfa yalnızca https adresinden açılabilir." : "Ürün listesi dosyası okunamadı.");
+  try { await applyList(pw); unlock(); }
+  catch(err){
+    say(err.code === "password" ? "Şifre yanlış."
+      : err.code === "missing" ? "Sunucuda ürün listesi (urunler.enc) bulunamadı."
+      : err.code === "server" ? "Ürün listesi okunamadı: " + err.message
+      : err.code === "insecure" ? "Bu sayfa yalnızca https adresinden açılabilir."
+      : err.code === "format" ? "Ürün listesi dosyası okunamadı."
+      : "Bağlantı kurulamadı. İnterneti kontrol edip tekrar deneyin.");
     $("lockInput").select();
   } finally { btn.disabled = false; btn.textContent = "Giriş yap"; }
 };
@@ -527,6 +554,7 @@ $("fileInput").onchange = async e => {
   e.target.value = "";
 };
 
+$("fileBtn").hidden = !!DRIVE;
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 initData();
 })();
